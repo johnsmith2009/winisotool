@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# winisotool - write a Windows ISO to a USB stick or optical disc.
+#
+#   winisotool file.iso /dev/sdX    (USB: erases the whole device, needs root)
+#   winisotool file.iso /dev/sr0    (DVD/BD)
+#
+# Why not dd: Windows ISOs boot through El Torito only (no MBR, not isohybrid),
+# so a raw copy boots from optical media but not from USB. For USB we build an
+# MBR + FAT32 stick and copy the files. FAT32 is what UEFI firmware can boot;
+# its 4 GiB file limit is handled by splitting install.wim/esd into .swm parts.
+#
+# Needs: util-linux, dosfstools, wimlib (for large or Windows 7 images),
+#        GRUB i386-pc (optional, legacy BIOS boot), growisofs or xorriso (DVD).
+set -euo pipefail
+PATH=$PATH:/usr/sbin:/sbin
+
+FAT_MAX=4294967295   # largest file FAT32 can hold, in bytes
+SWM_MIB=3800         # size of each split part
+
+die()  { echo "winisotool: $*" >&2; exit 1; }
+say()  { echo "==> $*"; }
+need() { command -v "$1" >/dev/null || die "missing '$1' (install ${2:-$1})"; }
+
+[[ $# -eq 2 ]] || die "usage: winisotool file.iso /dev/sdX"
+iso=$1
+[[ -f $iso && -r $iso ]] || die "cannot read $iso"
+[[ -b $2 ]] || die "$2 is not a block device"
+dev=$(readlink -f "$2")
+need lsblk util-linux
+type=$(lsblk -dno TYPE "$dev")
+
+# --- optical: burn the image verbatim, which keeps the El Torito boot records
+if [[ $type == rom ]]; then
+    if command -v growisofs >/dev/null; then
+        exec growisofs -dvd-compat -Z "$dev=$iso"
+    fi
+    need xorriso "growisofs or xorriso"
+    exec xorriso -as cdrecord -v dev="$dev" "$iso"
+fi
+
+# --- USB: safety checks
+[[ $EUID -eq 0 ]] || die "writing to USB needs root"
+if [[ ${FORCE:-0} != 1 ]]; then
+    [[ $type == disk ]] || die "$dev is a $type; give the whole disk, e.g. /dev/sdb"
+    [[ $(lsblk -dno RM "$dev") -eq 1 || $(lsblk -dno TRAN "$dev") == usb ]] ||
+        die "$dev is not removable or USB (FORCE=1 overrides)"
+fi
+if lsblk -lno MOUNTPOINT "$dev" | grep -qxE '/|/boot|/boot/efi|/home|/usr|/var|\[SWAP\]'; then
+    die "$dev holds part of the running system"
+fi
+iso_src=$(df -P "$iso" | awk 'NR==2 {print $1}')
+if [[ $iso_src == /dev/* ]] &&
+   lsblk -lnpo NAME "$dev" | grep -qxF "$(readlink -f "$iso_src")"; then
+    die "the ISO is stored on $dev"
+fi
+(( $(blockdev --getsize64 "$dev") > $(stat -Lc %s "$iso") + 256*1024*1024 )) ||
+    die "$dev is too small for this ISO"
+
+need sfdisk util-linux
+need wipefs util-linux
+need mkfs.vfat dosfstools
+
+work=$(mktemp -d "${TMPDIR:-/var/tmp}/winisotool.XXXXXX")
+src=$work/iso dst=$work/usb
+mkdir "$src" "$dst"
+cleanup() {
+    umount "$dst" 2>/dev/null || true
+    umount "$src" 2>/dev/null || true
+    # never recurse: a failed umount must not lead to deleting mounted files
+    rm -f "$work"/*.wim "$work"/*.efi
+    rmdir "$src" "$dst" "$work" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# --- inspect the ISO before touching the device
+mount -t udf -o loop,ro "$iso" "$src" 2>/dev/null ||
+    mount -o loop,ro "$iso" "$src" || die "cannot mount $iso"
+
+# case-insensitive lookup of a path inside the ISO
+lookup() { find "$src" -ipath "$src/$1" -print -quit; }
+
+[[ -n $(lookup sources/boot.wim) || -n $(lookup x64/sources/boot.wim) ]] ||
+    die "this does not look like a Windows installation ISO"
+
+big=()
+while IFS= read -r -d '' f; do
+    case ${f,,} in
+        *.wim|*.esd) big+=("${f#"$src"/}") ;;
+        *) die "${f#"$src"/} is over 4 GiB and cannot be split" ;;
+    esac
+done < <(find "$src" -type f -size +${FAT_MAX}c -print0)
+(( ${#big[@]} == 0 )) || need wimlib-imagex "wimlib / wimtools"
+
+# Windows 7 x64 has no removable-media UEFI loader; take it from install.wim
+win7_efi=
+if [[ -n $(lookup efi/microsoft/boot) && -z $(lookup 'efi/boot/boot*.efi') ]]; then
+    need wimlib-imagex "wimlib / wimtools"
+    wim=$(lookup sources/install.wim)
+    [[ -n $wim ]] || die "no UEFI loader in ISO and no install.wim to take one from"
+    wimlib-imagex extract "$wim" 1 /Windows/Boot/EFI/bootmgfw.efi \
+        --dest-dir="$work" --no-acls >/dev/null
+    win7_efi=$work/bootmgfw.efi
+fi
+
+# --- erase, partition, format
+lsblk -o NAME,SIZE,MODEL,LABEL,MOUNTPOINT "$dev"
+read -rp "Everything on $dev will be ERASED. Type 'yes' to continue: " answer
+[[ $answer == yes ]] || die "aborted"
+
+while read -r mp; do
+    [[ -z $mp ]] || umount "$mp" || die "cannot unmount $mp"
+done < <(lsblk -lno MOUNTPOINT "$dev")
+
+say "Partitioning $dev"
+while read -r node; do
+    wipefs -qaf "$node"
+done < <(lsblk -lnpo NAME "$dev" | tac)          # partitions first, disk last
+printf 'label: dos\nstart=2048, type=c, bootable\n' | sfdisk -q "$dev"
+blockdev --rereadpt "$dev" 2>/dev/null || partprobe "$dev" 2>/dev/null || true
+udevadm settle 2>/dev/null || sleep 2
+part=$dev
+[[ $dev =~ [0-9]$ ]] && part+=p
+part+=1
+[[ -b $part ]] || die "partition $part did not appear"
+mkfs.vfat -F 32 -n WINSETUP "$part" >/dev/null
+mount "$part" "$dst"
+
+# --- copy
+say "Copying files"
+(cd "$src" && find . -type f ! -size +${FAT_MAX}c \
+    -exec cp --parents --no-preserve=all -t "$dst" {} +)
+
+for rel in "${big[@]}"; do
+    in=$src/$rel
+    if [[ ${rel,,} == *.esd ]]; then
+        # solid ESD archives cannot be split; recompress to a normal WIM first
+        say "Converting $rel (slow; uses space in ${TMPDIR:-/var/tmp})"
+        wimlib-imagex export "$in" all "$work/tmp.wim" --compress=LZX
+        in=$work/tmp.wim
+    fi
+    say "Splitting $rel"
+    mkdir -p "$(dirname "$dst/$rel")"
+    wimlib-imagex split "$in" "$dst/${rel%.*}.swm" "$SWM_MIB"
+    rm -f "$work/tmp.wim"
+done
+
+if [[ -n $win7_efi ]]; then
+    say "Adding UEFI boot loader"
+    efi=$(find "$dst" -maxdepth 1 -iname efi -print -quit)
+    efi=${efi:-$dst/efi}
+    mkdir -p "$efi/boot"
+    cp "$win7_efi" "$efi/boot/bootx64.efi"
+fi
+
+# --- legacy BIOS boot: GRUB in the MBR chainloads Windows' bootmgr
+grub=$(command -v grub-install || command -v grub2-install || true)
+bios=no
+if [[ -n $grub && -n $(lookup bootmgr) ]]; then
+    say "Installing BIOS boot loader"
+    if "$grub" --target=i386-pc --boot-directory="$dst/boot" --force "$dev"; then
+        cfg=$(find "$dst/boot" -maxdepth 1 -type d -name 'grub*' -print -quit)
+        printf 'ntldr /bootmgr\nboot\n' > "$cfg/grub.cfg"
+        bios=yes
+    fi
+fi
+[[ $bios == yes ]] || say "Note: stick is UEFI-only (no usable GRUB i386-pc or bootmgr)"
+
+say "Flushing to device (can take several minutes)"
+umount "$dst"
+sync
+say "Done. It is safe to remove $dev."
